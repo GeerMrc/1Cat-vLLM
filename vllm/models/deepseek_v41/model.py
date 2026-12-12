@@ -1517,15 +1517,22 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
 
             # One store per stage over its own KV sources ({2, 8, 14} | {20});
             # the memfd handshake is per TP group, so stages never share it.
-            shared.store = V41PackedKV(
-                {
-                    layer: c.compress_ratios[layer]
-                    for layer in c.kv_source_layer_ids
-                    if self.start_layer <= layer < self.end_layer
-                },
-                vllm_config.model_config.max_model_len,
-                torch.device("cuda", torch.accelerator.current_device_index()),
-                get_tp_group(),
+            _pk_sources = {
+                layer: c.compress_ratios[layer]
+                for layer in c.kv_source_layer_ids
+                if self.start_layer <= layer < self.end_layer
+            }
+            # fix/batch-pp-commit (PR #1746 hunk parity): a stage with no KV
+            # source layers must not build a zero-size packed-KV arena.
+            shared.store = (
+                V41PackedKV(
+                    _pk_sources,
+                    vllm_config.model_config.max_model_len,
+                    torch.device("cuda", torch.accelerator.current_device_index()),
+                    get_tp_group(),
+                )
+                if _pk_sources
+                else None
             )
         # Packed KV shares the same session-prefix lifetime as device state.
         self._v41_shared = shared
@@ -1676,6 +1683,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             # Set while a deferred round (side stream) clips and commits the
             # armed forward: its selectors come from that forward's snapshot.
             self._deferred: int | None = None
+            # fix/batch-pp-commit (protocol: docs/development/
+            # batch-commit-protocol.md): round sequence number, the req ids of
+            # the last forward (sampled-count alignment), and the tombstone
+            # counter for counts that arrive after their round was drained.
+            self._pp_round = 0
+            self._batch_req_ids: list[str] = []
+            self._tombstone_drops = 0
+            # Snapshot turns still referenced by a live (not fully consumed)
+            # armed entry: ring reuse must skip them.
+            self._live_turns: set[int] = set()
             self.hash_batch = None
         # M1: called eagerly with (hidden, pre) at a real or simulated stage
         # boundary (benchmarks/deepseek_v41/tools/pp2_m1.py).
@@ -1907,8 +1924,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
 
     def v41_begin_deferred(self):
         """Runner hook: a non-last stage handles a round off the main stream."""
-        armed = getattr(self, "_armed_rows", None)
-        self._deferred = None if armed is None else armed[2]
+        # fix/batch-pp-commit: the deferred selectors belong to the round the
+        # side stream is about to commit, i.e. the armed queue's head turn.
+        armed_queue = getattr(self, "_armed_rows_queue", None)
+        self._deferred = None if not armed_queue else armed_queue[0][0]
 
     def v41_end_deferred(self):
         self._deferred = None
@@ -1919,6 +1938,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             return
         # Set here, not in forward: a CUDA graph replay runs no Python.
         self.batch_reqs = len(req_ids)
+        # fix/batch-pp-commit: commit() aligns sampled counts to this order.
+        self._batch_req_ids = list(req_ids)
         if True:  # batched state checks raise here (recorded on device)
             if self.hash_batch is not None:
                 self.hash_batch.check_errors()
@@ -1968,6 +1989,18 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             if slot is not None:
                 self._free_slots.insert(0, slot)  # reuse the oldest last
                 self._slot_done[slot] = done
+        # fix/batch-pp-commit: a finished request's remaining obligations are
+        # void — its slot is reset on reuse, so an un-flushed final delta is
+        # discarded with it. Drop its rows from every armed entry so a later
+        # commit can never hit the recycled slot (false "(commit)" trap).
+        armed_queue = getattr(self, "_armed_rows_queue", None)
+        if armed_queue:
+            gone = set(req_ids)
+            for entry in list(armed_queue):
+                entry[3] = [r for r in entry[3] if r[0] not in gone]
+                if not entry[3]:
+                    armed_queue.remove(entry)
+                    self._live_turns.discard(entry[0])
 
     def _restore_slot(self, slot, cached, tail):
         """A fresh slot at a prefix hit: the C2 pair and the Engram hash
@@ -2213,20 +2246,43 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             counts = accepted_counts[:reqs].to(torch.int64)
             prefill = self.batch_prefill[:reqs]
             if self.stage_commit is not None:
-                # Prefill rows committed after the forward; decode rows wait
-                # for these counts (or the next forward's computed tokens).
-                armed = getattr(self, "_armed_rows", None)
-                if armed is None:
+                # fix/batch-pp-commit (channel A, async scheduling): consume
+                # the armed queue head iff it belongs to the round these
+                # counts were sampled for. Alignment of the counts' row order
+                # to _batch_req_ids holds by the receive path's construction.
+                armed_queue = getattr(self, "_armed_rows_queue", None)
+                if not armed_queue:
+                    return  # this round armed nothing (prefill-only)
+                head_turn, head_seq, head_n, head_rows = armed_queue[0]
+                if head_seq != self._pp_round:
+                    # A stale head means this round's counts were skipped
+                    # (chunked-prefill receive skip) or already drained; its
+                    # remaining rows resolve through the delta drain. Drop
+                    # the counts as a tombstone (counted, never re-committed).
+                    self._tombstone_drops += 1
                     return
-                self._armed_rows = None
-                snap_slots, snap_prefill, _, _ = self._snapshots[armed[2]]
-                reqs = min(reqs, len(armed[0]))
-                counts = counts[:reqs]
-                selector = torch.where(snap_prefill[:reqs], -1, counts)
-                self._commit_batch(selector, reqs, snap_slots)
+                armed_queue.popleft()
+                self._live_turns.discard(head_turn)
+                row_of = {r: i for i, r in enumerate(self._batch_req_ids[:reqs])}
+                # Full-length column map (decode rows carry their counts
+                # column, prefill/absent rows -1): one device-side gather,
+                # no host syncs (this may run on the side stream).
+                cols = [-1] * head_n
+                for req, _, row in head_rows:
+                    cols[row] = row_of.get(req, -1)
+                col_t = torch.tensor(cols, dtype=torch.int64, device=counts.device)
+                snap_slots, snap_prefill, _, _ = self._snapshots[head_turn]
+                missing = col_t < 0
+                picked = counts[col_t.clamp_min(0)]
+                selector = torch.where(
+                    missing | snap_prefill[:head_n],
+                    torch.full_like(picked, -1),
+                    picked,
+                )
+                self._commit_batch(selector, head_n, snap_slots)
                 done = torch.cuda.Event()
                 done.record()
-                self._snapshot_done[armed[2]] = done
+                self._snapshot_done[head_turn] = done
                 return
             selector = torch.where(prefill, self.batch_lengths[:reqs], counts)
             self._commit_batch(selector, reqs)
@@ -2258,16 +2314,50 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             if armed_queue is None:
                 armed_queue = deque()
                 self._armed_rows_queue = armed_queue
-            if len(armed_queue) >= len(self._snapshots):
+            # fix/batch-pp-commit: every executed (non-empty) forward is one
+            # round; commit() matches the counts it receives to this seq.
+            self._pp_round += 1
+            if len(armed_queue) >= len(self._snapshots) - 8:
+                # Under async a stuck head means missed counts; under sync a
+                # retained row that never reappeared nor finished. Both are
+                # bugs, not load (protocol: batch-commit-protocol.md).
                 raise RuntimeError(
-                    "V4.1 PP batch: pending decode microbatches exceeded snapshot ring"
+                    "V4.1 PP batch: armed decode rounds exceed the snapshot "
+                    f"ring headroom ({len(armed_queue)} pending)"
                 )
             prefill = self.batch_prefill[:reqs]
             self._commit_batch(
                 torch.where(prefill, self.batch_lengths[:reqs], -1), reqs
             )
             if any(c >= p for c, p in zip(num_computed, num_prompt)):
+                # Decode rows are exactly those whose prompt is complete
+                # (host-side, no GPU sync); prefill rows committed above.
+                rows = [
+                    (req, before, row)
+                    for row, (req, before) in enumerate(zip(req_ids, num_computed))
+                    if before >= num_prompt[row]
+                ]
+                # F4: the same (req, before) pair armed twice means a round
+                # was enqueued twice — silent double-commit otherwise.
+                seen = {
+                    (req, before)
+                    for _, _, _, entry_rows in armed_queue
+                    for req, before, _ in entry_rows
+                }
+                dup = [r for r in rows if (r[0], r[1]) in seen]
+                if dup:
+                    raise RuntimeError(
+                        f"V4.1 PP batch: duplicate arming of {dup[:3]}"
+                    )
                 turn = self._snapshot_turn
+                for _ in range(len(self._snapshots)):
+                    if turn not in self._live_turns:
+                        break
+                    turn = (turn + 1) % len(self._snapshots)
+                else:
+                    raise RuntimeError(
+                        "V4.1 PP batch: no free snapshot turn (ring exhausted)"
+                    )
                 self._snapshot_turn = (turn + 1) % len(self._snapshots)
                 done = self._snapshot_done[turn]
                 if done is not None:
@@ -2283,7 +2373,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     ),
                 ):
                     target[:reqs].copy_(source[:reqs])
-                armed_queue.append((list(req_ids), list(num_computed), turn))
+                self._live_turns.add(turn)
+                armed_queue.append([turn, self._pp_round, reqs, rows])
             return
         if self.stage_commit.after_forward(req_ids, num_computed, num_prompt):
             self._commit(self.pending_length)
@@ -2296,28 +2387,55 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             armed_queue = getattr(self, "_armed_rows_queue", None)
             if not armed_queue:
                 return
+            # fix/batch-pp-commit (channel B, sync scheduling): per-row drain,
+            # oldest entry first. A row absent from this step was not hashed
+            # in it and keeps its obligation (absent-delta lemma); a row's
+            # delta is bounded by the next armed entry's `before` for the
+            # same request, so consecutive entries telescope per round
+            # without double counting.
             now = dict(zip(req_ids, num_computed))
-            # Drain in FIFO microbatch order while requests have advanced (#1572).
-            while armed_queue:
-                head_reqs, head_before, head_turn = armed_queue[0]
-                if len(armed_queue) > 1 and not any(
-                    r in now and now[r] > before
-                    for r, before in zip(head_reqs, head_before)
-                ):
-                    break
-                armed_queue.popleft()
-                counts = [
-                    now[r] - before if r in now else -1
-                    for r, before in zip(head_reqs, head_before)
-                ]
-                reqs = len(counts)
-                snap_slots, snap_prefill, _, _ = self._snapshots[head_turn]
-                selector = torch.tensor(counts, dtype=torch.int64).to(
-                    self.batch_prefill.device, non_blocking=True
-                )
-                self._commit_batch(
-                    torch.where(snap_prefill[:reqs], -1, selector), reqs, snap_slots
-                )
+            entries = list(armed_queue)  # oldest first
+            for i, entry in enumerate(entries):
+                turn, _seq, n, entry_rows = entry
+                if not entry_rows:
+                    armed_queue.remove(entry)
+                    self._live_turns.discard(turn)
+                    continue
+                commit_vals = [-1] * n
+                keep = []
+                resolved = False
+                for req, before, row in entry_rows:
+                    limit = None
+                    for later in entries[i + 1 :]:
+                        if any(lrq == req for lrq, _, _ in later[3]):
+                            limit = next(
+                                lb for lrq, lb, _ in later[3] if lrq == req
+                            )
+                            break
+                    end = limit if limit is not None else now.get(req)
+                    if end is None or end - before < 0:
+                        # Absent this step, or a deferred correction: the
+                        # obligation persists (slot not hashed meanwhile).
+                        keep.append((req, before, row))
+                        continue
+                    commit_vals[row] = end - before
+                    resolved = True
+                if resolved:
+                    snap_slots, snap_prefill, _, _ = self._snapshots[turn]
+                    selector = torch.tensor(
+                        commit_vals, dtype=torch.int64
+                    ).to(self.batch_prefill.device, non_blocking=True)
+                    self._commit_batch(
+                        torch.where(snap_prefill[:n], -1, selector), n, snap_slots
+                    )
+                if keep:
+                    entry[3] = keep
+                else:
+                    armed_queue.remove(entry)
+                    self._live_turns.discard(turn)
+                    done = torch.cuda.Event()
+                    done.record()
+                    self._snapshot_done[turn] = done
             return
         count = self.stage_commit.before_forward(req_ids, num_computed)
         if count is not None:
