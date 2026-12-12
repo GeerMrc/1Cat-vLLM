@@ -2283,6 +2283,38 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 done = torch.cuda.Event()
                 done.record()
                 self._snapshot_done[head_turn] = done
+                # Cascade: older armed rows for these requests are bounded by
+                # this round's before (their own round's acceptance); without
+                # it the drain would re-commit this round's span from `now`.
+                bound = {req: before for req, before, _ in head_rows}
+                for entry in reversed(armed_queue):  # newest -> oldest
+                    rows = entry[3]
+                    vals = [-1] * entry[2]
+                    keep = []
+                    resolved = False
+                    for req, before, row in rows:
+                        limit = bound.get(req)
+                        if limit is not None and limit - before > 0:
+                            vals[row] = limit - before
+                            resolved = True
+                        else:
+                            keep.append((req, before, row))
+                        bound[req] = before
+                    if resolved:
+                        e_slots, e_prefill, _, _ = self._snapshots[entry[0]]
+                        sel = torch.where(
+                            e_prefill[: entry[2]],
+                            -1,
+                            torch.tensor(vals, dtype=torch.int64).to(
+                                counts.device, non_blocking=True
+                            ),
+                        )
+                        self._commit_batch(sel, entry[2], e_slots)
+                    entry[3] = keep
+                    if not keep:
+                        armed_queue.remove(entry)
+                        self._live_turns.discard(entry[0])
+                        self._snapshot_done[entry[0]] = done
                 return
             selector = torch.where(prefill, self.batch_lengths[:reqs], counts)
             self._commit_batch(selector, reqs)

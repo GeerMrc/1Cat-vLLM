@@ -47,7 +47,12 @@ not just a crash.
   log equality, per-request total reconciliation), not by a host raise.
 - On consumption: rows are matched by req id against the stashed
   `_batch_req_ids`; `selector = where(snap_prefill, -1, counts)`; commit;
-  record `_snapshot_done[turn]`; pop.
+  record `_snapshot_done[turn]`; pop. Older armed rows for the consumed
+  round's requests are then **cascade-bounded**: walking the queue newest to
+  oldest with a running per-request bound (the consumed round's `before`),
+  each older row commits only its own round's span. Without the cascade the
+  delta drain would re-commit the consumed round's span from `now`
+  (double count).
 - Requests finished at the last rank still carry their final counts in that
   round's matrix (padded rows are skipped), so their last commit lands before
   the scheduler-side `v41_release` of the next step reaches this rank.
