@@ -114,6 +114,9 @@ def main() -> int:
                 if p.is_file():
                     zi = zipfile.ZipInfo(p.relative_to(root).as_posix())
                     zi.external_attr = (p.stat().st_mode & 0xFFFF) << 16
+                    # ZipInfo defaults to STORED; the deflate above only
+                    # applies to write() calls, not writestr (T7 audit P2).
+                    zi.compress_type = zipfile.ZIP_DEFLATED
                     zf.writestr(zi, p.read_bytes())
 
     manifest["overlay_wheel"] = (out_wheel.name, sha256(out_wheel))

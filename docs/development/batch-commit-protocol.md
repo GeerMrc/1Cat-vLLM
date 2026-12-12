@@ -19,7 +19,8 @@ not just a crash.
   numbers are only valid inside one slot generation (between `v41_release`
   recycles).
 - Each armed round is an entry in `_armed_rows_queue`:
-  `(req_ids, num_computed, turn, seq)`.
+  `[turn, seq, n, rows]` with rows = list of `(req, before, row_index)`
+  decode rows of that round's batch.
 - `seq` is a per-rank monotonically increasing **round sequence number**,
   incremented once per executed forward in `pp_after_forward`. All PP ranks of
   a stage execute the same rounds, so `seq` is consistent per stage.
@@ -47,12 +48,11 @@ not just a crash.
   log equality, per-request total reconciliation), not by a host raise.
 - On consumption: rows are matched by req id against the stashed
   `_batch_req_ids`; `selector = where(snap_prefill, -1, counts)`; commit;
-  record `_snapshot_done[turn]`; pop. Older armed rows for the consumed
-  round's requests are then **cascade-bounded**: walking the queue newest to
-  oldest with a running per-request bound (the consumed round's `before`),
-  each older row commits only its own round's span. Without the cascade the
-  delta drain would re-commit the consumed round's span from `now`
-  (double count).
+  record `_snapshot_done[turn]`; pop. One armed entry per round plus one
+  receive per round imply the consumed head was the only live entry; commit()
+  asserts this (a violation means a missed receive). Older entries in front
+  of the head route to the tombstone path instead, so cross-entry
+  double-counting is structurally impossible (T7 audit).
 - Requests finished at the last rank still carry their final counts in that
   round's matrix (padded rows are skipped), so their last commit lands before
   the scheduler-side `v41_release` of the next step reaches this rank.

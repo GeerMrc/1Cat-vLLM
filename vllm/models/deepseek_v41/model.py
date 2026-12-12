@@ -2244,7 +2244,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             if reqs == 0:
                 return
             counts = accepted_counts[:reqs].to(torch.int64)
-            prefill = self.batch_prefill[:reqs]
             if self.stage_commit is not None:
                 # fix/batch-pp-commit (channel A, async scheduling): consume
                 # the armed queue head iff it belongs to the round these
@@ -2283,38 +2282,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 done = torch.cuda.Event()
                 done.record()
                 self._snapshot_done[head_turn] = done
-                # Cascade: older armed rows for these requests are bounded by
-                # this round's before (their own round's acceptance); without
-                # it the drain would re-commit this round's span from `now`.
-                bound = {req: before for req, before, _ in head_rows}
-                for entry in reversed(armed_queue):  # newest -> oldest
-                    rows = entry[3]
-                    vals = [-1] * entry[2]
-                    keep = []
-                    resolved = False
-                    for req, before, row in rows:
-                        limit = bound.get(req)
-                        if limit is not None and limit - before > 0:
-                            vals[row] = limit - before
-                            resolved = True
-                        else:
-                            keep.append((req, before, row))
-                        bound[req] = before
-                    if resolved:
-                        e_slots, e_prefill, _, _ = self._snapshots[entry[0]]
-                        sel = torch.where(
-                            e_prefill[: entry[2]],
-                            -1,
-                            torch.tensor(vals, dtype=torch.int64).to(
-                                counts.device, non_blocking=True
-                            ),
-                        )
-                        self._commit_batch(sel, entry[2], e_slots)
-                    entry[3] = keep
-                    if not keep:
-                        armed_queue.remove(entry)
-                        self._live_turns.discard(entry[0])
-                        self._snapshot_done[entry[0]] = done
+                # Structural invariant (T7 audit): one armed entry per round
+                # and a receive per round imply the consumed head was the
+                # only live entry — anything older means a missed receive.
+                if armed_queue:
+                    raise RuntimeError(
+                        "V4.1 PP batch: round "
+                        f"{head_seq} consumed while round "
+                        f"{armed_queue[0][1]} is still armed"
+                    )
                 return
             selector = torch.where(prefill, self.batch_lengths[:reqs], counts)
             self._commit_batch(selector, reqs)
@@ -2364,6 +2340,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             if any(c >= p for c, p in zip(num_computed, num_prompt)):
                 # Decode rows are exactly those whose prompt is complete
                 # (host-side, no GPU sync); prefill rows committed above.
+                # NOTE (T7): this also excludes 0-accept decode rounds,
+                # which cannot occur today (every round accepts >= 1 token).
                 rows = [
                     (req, before, row)
                     for row, (req, before) in enumerate(zip(req_ids, num_computed))

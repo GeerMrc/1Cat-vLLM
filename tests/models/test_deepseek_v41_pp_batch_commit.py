@@ -57,8 +57,7 @@ def _model_methods():
         picked.setdefault(n.name, []).append(n)
     out = {}
     for name, cands in picked.items():
-        out[name] = max(cands, key=lambda c: c.body[0].lineno if c.body else 0)
-        # the model-level ones have the longer bodies
+        # the model-level implementations have the longer bodies
         out[name] = max(cands, key=lambda c: len(ast.dump(c)))
     assert set(out) == names
 
